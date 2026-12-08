@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly backup of {{SERVICE_NAME}}
+
+[Timer]
+OnCalendar=*-*-* {{BACKUP_TIME}}:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

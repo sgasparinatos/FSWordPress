@@ -1,0 +1,4 @@
+#!/bin/sh
+# New files (uploads, plugins) must stay readable by nginx through group 33 (PLAN.md §6.4)
+umask 0027
+exec php-fpm -F

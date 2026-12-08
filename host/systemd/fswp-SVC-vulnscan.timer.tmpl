@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily WPScan check of {{SERVICE_NAME}}
+
+[Timer]
+OnCalendar=*-*-* {{VULN_SCAN_TIME}}:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

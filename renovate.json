@@ -1,0 +1,7 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "description": "Image digests come from stack/images.lock (fswp.sh images pin); Renovate handles GitHub Actions and pre-commit hooks. WordPress versions: fswpctl update --check (PLAN.md §11.4).",
+  "automerge": false,
+  "pre-commit": { "enabled": true }
+}

@@ -1,0 +1,72 @@
+# Debian installer answers for one FSWordPress VM (PLAN.md §5.1). Generated per service;
+# the rendered file contains the admin password hash and is deleted after the install.
+
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+d-i hw-detect/load_firmware boolean false
+
+# Static network: no DHCP or DNS from the host (PLAN.md §4.2)
+d-i netcfg/choose_interface select auto
+d-i netcfg/disable_autoconfig boolean true
+d-i netcfg/get_ipaddress string {{VM_IP}}
+d-i netcfg/get_netmask string {{D_VM_NETMASK}}
+d-i netcfg/get_gateway string {{VM_HOST_IP}}
+d-i netcfg/get_nameservers string {{VM_DNS}}
+d-i netcfg/confirm_static boolean true
+d-i netcfg/get_hostname string {{D_VM_NAME}}
+d-i netcfg/get_domain string localdomain
+d-i netcfg/hostname string {{D_VM_NAME}}
+
+d-i mirror/country string manual
+d-i mirror/http/hostname string deb.debian.org
+d-i mirror/http/directory string /debian
+d-i mirror/http/proxy string
+
+# Users: no root password (root login disabled), one sudo admin
+d-i passwd/root-login boolean false
+d-i passwd/user-fullname string FSWordPress admin
+d-i passwd/username string {{VM_ADMIN_USER}}
+d-i passwd/user-password-crypted password __ADMIN_PASSWORD_HASH__
+
+d-i clock-setup/utc boolean true
+d-i time/zone string UTC
+d-i clock-setup/ntp boolean false
+
+# Disk 1 only: GPT, EFI, /boot, LVM with the CIS layout. Disk 2 (data) is set up later by harden.
+d-i partman-auto/disk string /dev/vda
+d-i partman-auto/method string lvm
+d-i partman-auto-lvm/new_vg_name string vg0
+d-i partman-auto-lvm/guided_size string max
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean true
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
+d-i partman-efi/non_efi_system boolean true
+d-i partman-partitioning/choose_label select gpt
+d-i partman-partitioning/default_label string gpt
+d-i partman-auto/expert_recipe string {{D_PARTMAN_RECIPE}}
+d-i partman-auto/choose_recipe select fswp
+d-i partman-basicfilesystems/no_swap boolean false
+d-i partman/default_filesystem string ext4
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman/mount_style select uuid
+
+d-i apt-setup/non-free-firmware boolean false
+d-i apt-setup/contrib boolean false
+d-i apt-setup/services-select multiselect security, updates
+tasksel tasksel/first multiselect ssh-server
+d-i pkgsel/include string sudo lvm2 nftables openssh-server ca-certificates
+d-i pkgsel/upgrade select full-upgrade
+popularity-contest popularity-contest/participate boolean false
+
+d-i grub-installer/only_debian boolean true
+d-i grub-installer/bootdev string default
+
+# SSH keys for the admin, key-only SSH from the first boot, /tmp and /dev/shm as hardened tmpfs.
+d-i preseed/late_command string in-target sh -c 'set -e; install -d -m 700 -o {{VM_ADMIN_USER}} -g {{VM_ADMIN_USER}} /home/{{VM_ADMIN_USER}}/.ssh; echo {{D_AUTHORIZED_KEYS_B64}} | base64 -d > /home/{{VM_ADMIN_USER}}/.ssh/authorized_keys; chown {{VM_ADMIN_USER}}:{{VM_ADMIN_USER}} /home/{{VM_ADMIN_USER}}/.ssh/authorized_keys; chmod 600 /home/{{VM_ADMIN_USER}}/.ssh/authorized_keys; printf "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n" > /etc/ssh/sshd_config.d/00-fswp-install.conf; printf "tmpfs /tmp tmpfs defaults,nodev,nosuid,noexec,size=1G,mode=1777 0 0\ntmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0\n" >> /etc/fstab'
+
+d-i finish-install/reboot_in_progress note
+d-i debian-installer/exit/poweroff boolean true

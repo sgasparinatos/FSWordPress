@@ -1,0 +1,4 @@
+# CRS settings from the service settings (generated)
+SecAction "id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level={{WAF_PARANOIA}}"
+SecAction "id:900110,phase:1,pass,t:none,nolog,setvar:tx.inbound_anomaly_score_threshold={{WAF_ANOMALY_INBOUND}},setvar:tx.outbound_anomaly_score_threshold=4"
+SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS'"

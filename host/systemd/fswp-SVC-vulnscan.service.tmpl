@@ -1,0 +1,7 @@
+[Unit]
+Description=FSWordPress WPScan check of {{SERVICE_NAME}}
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{D_FSWP_ROOT}}/fswpctl --service {{SERVICE_NAME}} vulnscan --timer

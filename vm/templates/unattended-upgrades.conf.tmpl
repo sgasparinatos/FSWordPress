@@ -1,0 +1,8 @@
+// Security updates only; reboot inside the maintenance window when needed (PLAN.md §5.3).
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+        "origin=Docker";
+};
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "{{D_REBOOT_TIME}}";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";

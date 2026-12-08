@@ -1,0 +1,10 @@
+[Unit]
+Description=FSWordPress nightly backup of {{SERVICE_NAME}} (pull from VM, restic, off-site copy)
+After=network-online.target libvirtd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{D_FSWP_ROOT}}/fswpctl --service {{SERVICE_NAME}} backup --timer
+Nice=10
+IOSchedulingClass=idle

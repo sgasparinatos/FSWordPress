@@ -1,0 +1,9 @@
+[Unit]
+Description=Health check of {{SERVICE_NAME}} every {{HEALTH_INTERVAL}}
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={{HEALTH_INTERVAL}}
+
+[Install]
+WantedBy=timers.target

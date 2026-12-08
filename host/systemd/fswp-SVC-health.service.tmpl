@@ -1,0 +1,6 @@
+[Unit]
+Description=FSWordPress health check of {{SERVICE_NAME}}
+
+[Service]
+Type=oneshot
+ExecStart={{D_FSWP_ROOT}}/fswpctl --service {{SERVICE_NAME}} health --timer

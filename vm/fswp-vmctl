@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# fswp-vmctl: day-to-day operations INSIDE the VM. Called by the host's fswpctl
+# (as root via the admin account) or by fswp-export (as wpsvc, for fsops).
+#
+#   plugins lock | unlock [--minutes N] | status | update SLUG...|--all
+#   wp ARGS...            wp-cli in the wpcli container
+#   compose ARGS...       docker compose for the stack
+#   status | logs [SERVICE] | integrity | update-db
+#   isolate | unisolate   stop/start cloudflared and cron (incident runbook, PLAN.md §16)
+#   incident-collect      evidence archive to stdout
+#   export-backup-db | export-backup-files | export-inventory | export-health
+#   dockerinfo | inspect | rotest   used by `fswp.sh verify`
+#   import-db FILE | import-files FILE | save-env | rollback   used by fswpctl
+set -euo pipefail
+. /etc/fswp/fswp.env
+WPSVC=wpsvc
+BASE="$BASE_DIR"
+STATE="$BASE/state"
+LOCKF="$STATE/plugins.env"
+
+die() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+log() { printf '==> %s\n' "$*" >&2; }
+
+uid="$(id -u "$WPSVC")"
+if [[ $EUID -eq 0 ]]; then
+  W() { runuser -u "$WPSVC" -- env HOME="/home/$WPSVC" XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" DOCKER_HOST="unix:///run/user/$uid/docker.sock" "$@"; }
+elif [[ "$(id -un)" == "$WPSVC" ]]; then
+  export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
+  W() { "$@"; }
+else
+  die "run as root or $WPSVC"
+fi
+compose() {
+  W docker compose --project-directory "$BASE/stack" -f "$BASE/stack/compose.yaml" \
+    --env-file "$BASE/stack/.env" --env-file "$LOCKF" "$@"
+}
+is_locked() { grep -q '^PLUGINS_RO=true' "$LOCKF"; }
+wp() { compose run --rm -T wpcli "$@"; }
+cid() { compose ps -q "$1" 2>/dev/null | head -1; }
+
+set_plugins_ro() {  # true|false
+  echo "PLUGINS_RO=$1" | W tee "$LOCKF" >/dev/null
+  compose up -d --no-deps --wait wordpress >/dev/null
+}
+
+plugins() {
+  case "${1:-status}" in
+    lock)
+      set_plugins_ro true
+      W systemctl --user stop fswp-relock.timer 2>/dev/null || true
+      log "plugins and themes are read-only"
+      integrity || true ;;
+    unlock)
+      local minutes="$WP_UNLOCK_MINUTES"
+      [[ "${2:-}" == --minutes ]] && minutes="${3:?minutes}"
+      [[ "$minutes" =~ ^[0-9]+$ ]] || die "--minutes needs a number"
+      set_plugins_ro false
+      W systemctl --user stop fswp-relock.timer 2>/dev/null || true
+      W systemd-run --user --quiet --unit=fswp-relock --on-active="${minutes}m" \
+        --description="FSWordPress automatic plugin relock" /usr/local/sbin/fswp-vmctl plugins lock
+      log "plugins and themes are WRITABLE for ${minutes} minutes (automatic relock)" ;;
+    status)
+      if is_locked; then echo "locked"
+      else
+        local left; left="$(W systemctl --user show fswp-relock.timer -p NextElapseUSecMonotonic --value 2>/dev/null || true)"
+        echo "UNLOCKED (relock timer: ${left:-none})"
+      fi ;;
+    update)
+      shift
+      (($#)) || die "plugins update SLUG...|--all"
+      local was_locked=0
+      is_locked && was_locked=1
+      set_plugins_ro false
+      local rc=0
+      wp plugin update "$@" || rc=$?
+      if ((rc == 0)); then wp plugin verify-checksums "$@" || rc=$?; fi
+      ((was_locked)) && { set_plugins_ro true; log "relocked"; }
+      ((rc == 0)) || die "plugin update or checksum check failed (exit $rc); plugins are locked again"
+      log "plugins updated and verified" ;;
+    *) die "plugins lock|unlock [--minutes N]|status|update SLUG...|--all" ;;
+  esac
+}
+
+integrity() {
+  local out rc=0 status
+  out="$( { wp core verify-checksums && wp plugin verify-checksums --all --strict; } 2>&1 )" || rc=$?
+  if ((rc == 0)); then status="ok"; else status="mismatch"; fi
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "$status" | W tee "$STATE/integrity-status" >/dev/null
+  printf '%s\n' "$out" | logger -t fswp-integrity
+  ((rc == 0)) || { printf '%s\n' "$out" >&2; return 1; }
+}
+
+since_last() {  # timestamp of the previous health call (for "since last time" counters)
+  local f="$STATE/health-last" now; now="$(date -u +%FT%TZ)"
+  cat "$f" 2>/dev/null || echo "$now"
+  echo "$now" | W tee "$f" >/dev/null
+}
+
+export_health() {
+  local since disks="" d p waf=0 proxy=0 containers aide integrity tunnel lock updates
+  since="$(since_last | head -1)"
+  for d in "$BASE" "$BASE/wp-content" /var/log /; do
+    p="$(df -P "$d" | awk 'NR==2 {gsub("%","",$5); print $5}')"
+    disks+="$(jq -cn --arg m "$d" --argjson p "$p" '{mount:$m, percent:$p}'),"
+  done
+  containers="$(compose ps -a --format json 2>/dev/null | jq -cs 'flatten | map({service:.Service, state:.State, health:(.Health // "")})')"
+  [[ -n "$(cid waf)" ]] && waf="$(W docker logs --since "$since" "$(cid waf)" 2>&1 | grep -c '"http_code":403' || true)"
+  [[ -n "$(cid egress-proxy)" ]] && proxy="$(W docker logs --since "$since" "$(cid egress-proxy)" 2>&1 | grep -c 'TCP_DENIED' || true)"
+  if [[ -n "$(cid waf)" ]] && W docker exec "$(cid waf)" wget -q -T 5 -O /dev/null http://cloudflared:20241/ready 2>/dev/null; then tunnel=up; else tunnel=down; fi
+  aide="$(cat /var/lib/fswp/aide-status 2>/dev/null || echo 'never')"
+  integrity="$(cat "$STATE/integrity-status" 2>/dev/null || echo 'never')"
+  lock="$(plugins status)"
+  updates="$(apt list --upgradable 2>/dev/null | grep -c -- '-security' || true)"
+  jq -n --argjson c "${containers:-[]}" --argjson d "[${disks%,}]" --arg aide "$aide" --arg integ "$integrity" \
+    --arg tunnel "$tunnel" --arg lock "$lock" --argjson waf "${waf:-0}" --argjson proxy "${proxy:-0}" \
+    --argjson upd "${updates:-0}" --arg since "$since" \
+    '{since:$since, containers:$c, disks:$d, aide:$aide, integrity:$integ, tunnel:$tunnel,
+      plugins:$lock, waf_blocks:$waf, egress_denied:$proxy, security_updates_pending:$upd}'
+}
+
+case "${1:-}" in
+  plugins) shift; plugins "$@" ;;
+  wp) shift; if [[ -t 0 ]]; then compose run --rm wpcli "$@"; else compose run --rm -T wpcli "$@"; fi ;;
+  compose) shift; compose "$@" ;;
+  status) compose ps; echo "plugins: $(plugins status)"; cat "$BASE/deployed.conf" 2>/dev/null | grep -E '^(D_GIT_COMMIT|DEPLOYED_AT)=' ;;
+  logs) shift; compose logs --tail 200 "$@" ;;
+  integrity) integrity ;;
+  update-db) wp core update-db ;;
+  isolate) compose stop cloudflared cron; log "site offline (tunnel stopped), evidence untouched" ;;
+  unisolate) compose start cloudflared cron; log "tunnel started again" ;;
+  incident-collect)
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    compose logs --no-color --timestamps >"$tmp/containers.log" 2>&1 || true
+    journalctl -t fswp-watch -t fswp-integrity --since -14d --no-pager >"$tmp/changes.log" 2>&1 || true
+    journalctl -k --grep 'fswp-' --since -14d --no-pager >"$tmp/firewall.log" 2>&1 || true
+    cp /var/log/aide/aide-*.log "$tmp/" 2>/dev/null || true
+    ausearch -i -ts recent >"$tmp/audit.log" 2>/dev/null || true
+    find "$BASE/wp-content" -type f -mtime -14 -printf '%TY-%Tm-%Td %TH:%TM %u %p\n' 2>/dev/null | sort >"$tmp/changed-files.txt"
+    wp plugin list --format=json >"$tmp/plugins.json" 2>/dev/null || true
+    wp user list --fields=user_login,roles,user_registered --format=json >"$tmp/users.json" 2>/dev/null || true
+    tar -C "$tmp" -czf - . ;;
+  export-backup-db)
+    compose exec -T mysql sh -c 'MYSQL_PWD="$(cat /run/secrets/db_root_password)" exec mysqldump -uroot --single-transaction --quick --routines --triggers --events --set-gtid-purged=OFF --databases "$MYSQL_DATABASE"' ;;
+  export-backup-files)
+    compose run --rm -T --no-deps --entrypoint tar wpcli -C /var/www/html/wp-content -cf - plugins themes uploads languages ;;
+  export-inventory)
+    jq -n --arg core "$(wp core version)" --argjson plugins "$(wp plugin list --format=json --fields=name,version,status,update_version)" \
+      --argjson themes "$(wp theme list --format=json --fields=name,version,status,update_version)" \
+      '{core:$core, plugins:$plugins, themes:$themes}' ;;
+  export-health) export_health ;;
+  import-db)
+    [[ -f "${2:-}" ]] || die "import-db FILE"
+    compose exec -T mysql sh -c 'MYSQL_PWD="$(cat /run/secrets/db_root_password)" exec mysql -uroot' <"$2"
+    log "database restored from $2" ;;
+  import-files)
+    [[ -f "${2:-}" ]] || die "import-files FILE.tar"
+    compose run --rm -T --no-deps --entrypoint tar wpcli -C /var/www/html/wp-content -xf - <"$2"
+    log "wp-content restored from $2" ;;
+  save-env)  # remember the running deploy so `rollback` can return to it (fswpctl update)
+    cp "$BASE/stack/.env" "$STATE/env.prev"; log "current deploy saved for rollback" ;;
+  rollback)
+    [[ -f "$STATE/env.prev" ]] || die "nothing to roll back to"
+    cp "$STATE/env.prev" "$BASE/stack/.env"
+    compose up -d --remove-orphans --wait --wait-timeout 300
+    log "rolled back to the previous images (database changes are NOT undone)" ;;
+  dockerinfo) W docker info --format '{{json .SecurityOptions}} cgroup={{.CgroupVersion}} root={{.DockerRootDir}}' ;;
+  inspect)
+    # shellcheck disable=SC2046  # one argument per container id
+    W docker inspect $(compose ps -q) | jq -c '.[] | {name:.Name, ro:.HostConfig.ReadonlyRootfs,
+      capdrop:.HostConfig.CapDrop, user:.Config.User, ports:(.HostConfig.PortBindings // {}),
+      nnp:(.HostConfig.SecurityOpt // [] | any(test("no-new-privileges")))}' ;;
+  rotest)
+    # every container that has a shell must refuse writes to / (V8); plugins must be read-only when locked (V10)
+    for svc in $(compose ps --services --status running); do
+      c="$(cid "$svc")"
+      if W docker exec "$c" sh -c 'touch /fswp-probe' 2>/dev/null; then echo "$svc root-writable"
+      elif W docker exec "$c" sh -c 'true' 2>/dev/null; then echo "$svc read-only"
+      else echo "$svc no-shell"; fi
+    done
+    if is_locked; then
+      if W docker exec "$(cid wordpress)" sh -c 'touch /var/www/html/wp-content/plugins/.fswp-probe' 2>/dev/null; then
+        echo "plugins writable-while-locked"; else echo "plugins read-only"; fi
+    fi ;;
+  *) sed -n '2,15p' "$0" >&2; exit 1 ;;
+esac

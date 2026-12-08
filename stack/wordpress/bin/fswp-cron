@@ -1,0 +1,13 @@
+#!/bin/sh
+# WP-Cron worker (PLAN.md §7.8): run due events every WP_CRON_INTERVAL seconds.
+umask 0027
+interval="${WP_CRON_INTERVAL:-60}"
+cd /var/www/html || exit 1
+while :; do
+  wp cron event run --due-now --quiet || echo "fswp-cron: wp cron event run failed" >&2
+  if wp cli has-command "action-scheduler run" >/dev/null 2>&1; then
+    wp action-scheduler run --quiet || echo "fswp-cron: action-scheduler run failed" >&2
+  fi
+  touch /tmp/fswp-cron-heartbeat
+  sleep "$interval"
+done

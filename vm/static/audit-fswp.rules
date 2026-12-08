@@ -1,0 +1,11 @@
+# FSWordPress additions to the CIS audit rules
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d/ -p wa -k scope
+-w /var/log/sudo.log -p wa -k sudo_log
+-w /etc/ssh/sshd_config -p wa -k sshd
+-w /etc/ssh/sshd_config.d/ -p wa -k sshd
+-w /etc/nftables.conf -p wa -k firewall
+-w /etc/subuid -p wa -k identity
+-w /etc/subgid -p wa -k identity
+-w /usr/local/sbin/ -p wa -k fswp_tools
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules

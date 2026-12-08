@@ -1,0 +1,17 @@
+#!/bin/sh
+# Daily AIDE check. Writes a one-line, world-readable status for the health check
+# (the full report stays root-only in /var/log/aide/).
+set -u
+mkdir -p /var/log/aide /var/lib/fswp
+report=/var/log/aide/aide-$(date +%F).log
+aide --config=/etc/aide/aide.conf --check >"$report" 2>&1
+rc=$?
+chmod 0600 "$report"
+case $rc in
+  0) status="ok" ;;
+  1|2|3|4|5|6|7) status="changed $(grep -cE '^(f|d|l)[^ ]* ' "$report" 2>/dev/null || echo ?)" ;;
+  *) status="error $rc" ;;
+esac
+printf '%s %s\n' "$(date -u +%FT%TZ)" "$status" >/var/lib/fswp/aide-status
+chmod 0644 /var/lib/fswp/aide-status
+[ "$rc" -le 7 ] && exit 0 || exit "$rc"

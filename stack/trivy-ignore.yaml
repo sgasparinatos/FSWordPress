@@ -1,0 +1,8 @@
+# Accepted Trivy findings (PLAN.md §7.1). Each entry needs a reason and an expiry date,
+# after which the finding blocks deploys again. Example:
+# vulnerabilities:
+#   - id: CVE-2025-00000
+#     paths: ["usr/lib/x86_64-linux-gnu/libexample.so"]
+#     statement: "Not reachable: the library is only used by a CLI tool we never run."
+#     expired_at: 2027-03-31
+vulnerabilities: []

@@ -1,0 +1,10 @@
+<!-- libvirt network for one service (PLAN.md §4.2).
+     forward mode='open': libvirt adds NO firewall rules; the shared nftables table decides.
+     No DHCP and no DNS: the VM has a static address and never talks to a service on the host. -->
+<network>
+  <name>{{D_LIBVIRT_NET}}</name>
+  <forward mode='open'/>
+  <bridge name='{{D_BRIDGE}}' stp='on' delay='0'/>
+  <dns enable='no'/>
+  <ip address='{{VM_HOST_IP}}' netmask='{{D_VM_NETMASK}}'/>
+</network>

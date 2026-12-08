@@ -1,0 +1,336 @@
+# FSWordPress stack (PLAN.md §7). Same file for every service: values come from
+# .env (written by fswp.sh, settings only) and state/plugins.env (plugin lock).
+# Credentials are Compose secrets from ${BASE_DIR}/secrets/<consumer>/.
+# Every container: read-only, all capabilities dropped, no new privileges,
+# non-root user, memory/CPU/PID limits, no published ports.
+name: ${COMPOSE_PROJECT_NAME}
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  pull_policy: never
+  logging:
+    driver: journald
+    options:
+      tag: "fswp/{{.Name}}"
+
+x-php-env: &php-env
+  PHP_MEMORY_LIMIT: ${PHP_MEMORY_LIMIT}
+  PHP_UPLOAD_MAX_MB: ${PHP_UPLOAD_MAX_MB}
+  PHP_MAX_EXECUTION_TIME: ${PHP_MAX_EXECUTION_TIME}
+  PHP_FPM_MAX_CHILDREN: ${PHP_FPM_MAX_CHILDREN}
+  WP_CRON_INTERVAL: ${WP_CRON_INTERVAL}
+  WP_CLI_CACHE_DIR: /tmp/wp-cli-cache
+  WP_CLI_PACKAGES_DIR: /tmp/wp-cli-packages
+
+x-wp-secrets: &wp-secrets
+  - {source: wp_db_password, target: db_password}
+  - {source: wp_salts, target: wp_salts}
+  - {source: wp_smtp_user, target: smtp_user}
+  - {source: wp_smtp_password, target: smtp_password}
+  - {source: wp_turnstile_secret, target: turnstile_secret}
+  - {source: wp_redis_password, target: redis_password}
+
+services:
+  # ── edge: Cloudflare Tunnel (outbound only) ─────────────────────────────
+  cloudflared:
+    <<: *hardened
+    image: ${IMG_CLOUDFLARED}
+    user: "65532:65532"
+    command: ["tunnel", "--no-autoupdate", "--protocol", "${CF_TUNNEL_PROTOCOL}",
+              "--metrics", "0.0.0.0:20241", "run", "--token-file", "/run/secrets/cf_tunnel_token"]
+    secrets: [cf_tunnel_token]
+    networks: [tunnel, edge]
+    cpus: ${CLOUDFLARED_CPUS}
+    mem_limit: ${CLOUDFLARED_MEM}
+    memswap_limit: ${CLOUDFLARED_MEM}
+    pids_limit: ${CLOUDFLARED_PIDS}
+    depends_on:
+      waf: {condition: service_healthy}
+
+  # ── WAF: nginx + ModSecurity + OWASP CRS, rate limits (PLAN.md §7.5) ─────
+  waf:
+    <<: *hardened
+    image: ${IMG_WAF}
+    user: "101:101"
+    entrypoint: ["nginx", "-c", "/etc/fswp/nginx.conf", "-g", "daemon off;"]
+    volumes:
+      - ${BASE_DIR}/stack/conf/waf:/etc/fswp:ro
+    tmpfs:
+      - /tmp:size=128m,mode=1777,noexec,nosuid,nodev
+      - /var/cache/nginx:size=16m,mode=1777,noexec,nosuid,nodev
+    networks: [edge, web]
+    cpus: ${WAF_CPUS}
+    mem_limit: ${WAF_MEM}
+    memswap_limit: ${WAF_MEM}
+    pids_limit: ${WAF_PIDS}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/fswp-healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      nginx: {condition: service_healthy}
+
+  # ── nginx: static files + FastCGI to PHP-FPM (PLAN.md §7.4) ─────────────
+  nginx:
+    <<: *hardened
+    image: ${IMG_NGINX}
+    user: "101:101"
+    group_add: ["33"]          # read wp-content (owned by www-data) without world-readable files (§6.4)
+    entrypoint: ["nginx", "-c", "/etc/fswp/nginx.conf", "-g", "daemon off;"]
+    volumes:
+      - ${BASE_DIR}/stack/conf/nginx:/etc/fswp:ro
+      - {type: bind, source: "${BASE_DIR}/wp-content/plugins", target: /var/www/html/wp-content/plugins, read_only: true}
+      - {type: bind, source: "${BASE_DIR}/wp-content/themes", target: /var/www/html/wp-content/themes, read_only: true}
+      - {type: bind, source: "${BASE_DIR}/wp-content/uploads", target: /var/www/html/wp-content/uploads, read_only: true}
+      - {type: bind, source: "${BASE_DIR}/wp-content/languages", target: /var/www/html/wp-content/languages, read_only: true}
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    networks: [web, app]
+    cpus: ${NGINX_CPUS}
+    mem_limit: ${NGINX_MEM}
+    memswap_limit: ${NGINX_MEM}
+    pids_limit: ${NGINX_PIDS}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/fswp-healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      wordpress: {condition: service_healthy}
+
+  # ── WordPress (PHP-FPM) ──────────────────────────────────────────────────
+  wordpress:
+    <<: *hardened
+    image: ${IMG_WORDPRESS}
+    user: "33:33"
+    environment: *php-env
+    secrets: *wp-secrets
+    volumes:
+      - ${BASE_DIR}/stack/conf/wordpress/wp-settings.json:/etc/fswp/wp-settings.json:ro
+      - {type: bind, source: "${BASE_DIR}/wp-content/plugins", target: /var/www/html/wp-content/plugins, read_only: "${PLUGINS_RO}"}
+      - {type: bind, source: "${BASE_DIR}/wp-content/themes", target: /var/www/html/wp-content/themes, read_only: "${PLUGINS_RO}"}
+      - ${BASE_DIR}/wp-content/uploads:/var/www/html/wp-content/uploads
+      - ${BASE_DIR}/wp-content/languages:/var/www/html/wp-content/languages
+      - ${BASE_DIR}/wp-content/upgrade:/var/www/html/wp-content/upgrade
+    tmpfs:
+      - /tmp:size=512m,mode=1777,noexec,nosuid,nodev
+    networks: [app, db, cache, proxy]
+    cpus: ${WORDPRESS_CPUS}
+    mem_limit: ${WORDPRESS_MEM}
+    memswap_limit: ${WORDPRESS_MEM}
+    pids_limit: ${WORDPRESS_PIDS}
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 9000) ? 0 : 1);"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      mysql: {condition: service_healthy}
+      egress-proxy: {condition: service_healthy}
+      smtp-forward: {condition: service_started}
+      redis: {condition: service_healthy, required: false}
+
+  # ── WP-Cron worker (PLAN.md §7.8); plugins/themes always read-only ───────
+  cron:
+    <<: *hardened
+    profiles: [worker]
+    image: ${IMG_WORDPRESS}
+    user: "33:33"
+    entrypoint: ["/usr/local/bin/fswp-cron"]
+    environment: *php-env
+    secrets: *wp-secrets
+    volumes:
+      - ${BASE_DIR}/stack/conf/wordpress/wp-settings.json:/etc/fswp/wp-settings.json:ro
+      - ${BASE_DIR}/wp-content/plugins:/var/www/html/wp-content/plugins:ro
+      - ${BASE_DIR}/wp-content/themes:/var/www/html/wp-content/themes:ro
+      - ${BASE_DIR}/wp-content/uploads:/var/www/html/wp-content/uploads
+      - ${BASE_DIR}/wp-content/languages:/var/www/html/wp-content/languages:ro
+    tmpfs:
+      - /tmp:size=128m,mode=1777,noexec,nosuid,nodev
+    networks: [db, cache, proxy]
+    cpus: ${CRON_CPUS}
+    mem_limit: ${CRON_MEM}
+    memswap_limit: ${CRON_MEM}
+    pids_limit: ${CRON_PIDS}
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/fswp-cron-heartbeat -mmin -$$(( (WP_CRON_INTERVAL * 3 + 59) / 60 )) | grep -q ."]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      mysql: {condition: service_healthy}
+
+  # ── wp-cli for deploys and admin commands: only via `compose run wpcli` ──
+  wpcli:
+    <<: *hardened
+    profiles: [tools]
+    restart: "no"
+    image: ${IMG_WORDPRESS}
+    user: "33:33"
+    entrypoint: ["/usr/local/bin/fswp-wp"]
+    environment: *php-env
+    secrets:
+      - {source: wp_db_password, target: db_password}
+      - {source: wp_salts, target: wp_salts}
+      - {source: wp_smtp_user, target: smtp_user}
+      - {source: wp_smtp_password, target: smtp_password}
+      - {source: wp_turnstile_secret, target: turnstile_secret}
+      - {source: wp_redis_password, target: redis_password}
+    volumes:
+      - ${BASE_DIR}/stack/conf/wordpress/wp-settings.json:/etc/fswp/wp-settings.json:ro
+      - ${BASE_DIR}/wp-content/plugins:/var/www/html/wp-content/plugins
+      - ${BASE_DIR}/wp-content/themes:/var/www/html/wp-content/themes
+      - ${BASE_DIR}/wp-content/uploads:/var/www/html/wp-content/uploads
+      - ${BASE_DIR}/wp-content/languages:/var/www/html/wp-content/languages
+      - ${BASE_DIR}/wp-content/upgrade:/var/www/html/wp-content/upgrade
+    tmpfs:
+      - /tmp:size=512m,mode=1777,noexec,nosuid,nodev
+    networks: [db, cache, proxy]
+    cpus: ${CRON_CPUS}
+    mem_limit: ${CRON_MEM}
+    memswap_limit: ${CRON_MEM}
+    pids_limit: ${CRON_PIDS}
+
+  # ── MySQL 8.4 LTS ────────────────────────────────────────────────────────
+  mysql:
+    <<: *hardened
+    image: ${IMG_MYSQL}
+    user: "999:999"
+    environment:
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD_FILE: /run/secrets/db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+    command: ["--innodb-buffer-pool-size=${DB_INNODB_BUFFER_POOL}", "--skip-name-resolve",
+              "--local-infile=0", "--mysqlx=OFF"]
+    secrets:
+      - {source: mysql_db_password, target: db_password}
+      - {source: mysql_root_password, target: db_root_password}
+    volumes:
+      - ${BASE_DIR}/mysql:/var/lib/mysql
+    tmpfs:
+      - /tmp:size=256m,mode=1777,noexec,nosuid,nodev
+      - /var/run/mysqld:size=16m,mode=1777,noexec,nosuid,nodev
+      - /var/lib/mysql-files:size=16m,mode=1777,noexec,nosuid,nodev
+    networks: [db]
+    cpus: ${MYSQL_CPUS}
+    mem_limit: ${MYSQL_MEM}
+    memswap_limit: ${MYSQL_MEM}
+    pids_limit: ${MYSQL_PIDS}
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # ── Redis (optional, profile "redis", PLAN.md §7.7) ───────────────────────
+  redis:
+    <<: *hardened
+    profiles: [redis]
+    image: ${IMG_REDIS}
+    user: "999:999"
+    command: ["redis-server", "/etc/fswp/redis.conf"]
+    secrets:
+      - {source: redis_acl, target: users.acl}
+      - {source: redis_password, target: redis_password}
+    volumes:
+      - ${BASE_DIR}/stack/conf/redis:/etc/fswp:ro
+      - ${BASE_DIR}/redis:/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    networks: [cache]
+    cpus: ${REDIS_CPUS}
+    mem_limit: ${REDIS_MEM}
+    memswap_limit: ${REDIS_MEM}
+    pids_limit: ${REDIS_PIDS}
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli --no-auth-warning --user ${REDIS_USER} ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ── Egress proxy: domain allow-list for everything WordPress calls (§7.12)
+  egress-proxy:
+    <<: *hardened
+    image: ${IMG_EGRESS_PROXY}
+    user: "squid"
+    command: ["squid", "-N", "-f", "/etc/fswp/squid.conf"]
+    volumes:
+      - ${BASE_DIR}/stack/conf/egress-proxy:/etc/fswp:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+      - /var/run/squid:size=4m,mode=1777,noexec,nosuid,nodev
+      - /var/cache/squid:size=16m,mode=1777,noexec,nosuid,nodev
+      - /var/log/squid:size=16m,mode=1777,noexec,nosuid,nodev
+    networks: [proxy, egress]
+    cpus: ${EGRESS_PROXY_CPUS}
+    mem_limit: ${EGRESS_PROXY_MEM}
+    memswap_limit: ${EGRESS_PROXY_MEM}
+    pids_limit: ${EGRESS_PROXY_PIDS}
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "3128"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ── SMTP forwarder: TCP pass-through to SMTP_HOST only (§7.9) ────────────
+  smtp-forward:
+    <<: *hardened
+    image: ${IMG_NGINX}
+    user: "101:101"
+    entrypoint: ["nginx", "-c", "/etc/fswp/nginx.conf", "-g", "daemon off;"]
+    volumes:
+      - ${BASE_DIR}/stack/conf/smtp-forward:/etc/fswp:ro
+    tmpfs:
+      - /tmp:size=8m,mode=1777,noexec,nosuid,nodev
+    networks: [proxy, egress]
+    cpus: ${SMTP_FORWARD_CPUS}
+    mem_limit: ${SMTP_FORWARD_MEM}
+    memswap_limit: ${SMTP_FORWARD_MEM}
+    pids_limit: ${SMTP_FORWARD_PIDS}
+
+# Only "tunnel" and "egress" reach the internet; everything else is internal (§7.2).
+networks:
+  tunnel:
+    ipam: {config: [{subnet: 172.30.1.0/24}]}
+  edge:
+    internal: true
+    ipam: {config: [{subnet: 172.30.2.0/24}]}
+  web:
+    internal: true
+    ipam: {config: [{subnet: 172.30.3.0/24}]}
+  app:
+    internal: true
+    ipam: {config: [{subnet: 172.30.4.0/24}]}
+  db:
+    internal: true
+    ipam: {config: [{subnet: 172.30.5.0/24}]}
+  cache:
+    internal: true
+    ipam: {config: [{subnet: 172.30.6.0/24}]}
+  proxy:
+    internal: true
+    ipam: {config: [{subnet: 172.30.7.0/24}]}
+  egress:
+    ipam: {config: [{subnet: 172.30.8.0/24}]}
+
+secrets:
+  cf_tunnel_token:     {file: "${BASE_DIR}/secrets/cloudflared/tunnel_token"}
+  wp_db_password:      {file: "${BASE_DIR}/secrets/wp/db_password"}
+  wp_salts:            {file: "${BASE_DIR}/secrets/wp/wp_salts"}
+  wp_smtp_user:        {file: "${BASE_DIR}/secrets/wp/smtp_user"}
+  wp_smtp_password:    {file: "${BASE_DIR}/secrets/wp/smtp_password"}
+  wp_turnstile_secret: {file: "${BASE_DIR}/secrets/wp/turnstile_secret"}
+  wp_redis_password:   {file: "${BASE_DIR}/secrets/wp/redis_password"}
+  mysql_db_password:   {file: "${BASE_DIR}/secrets/mysql/db_password"}
+  mysql_root_password: {file: "${BASE_DIR}/secrets/mysql/root_password"}
+  redis_acl:           {file: "${BASE_DIR}/secrets/redis/users.acl"}
+  redis_password:      {file: "${BASE_DIR}/secrets/redis/redis_password"}

@@ -1,0 +1,4 @@
+#!/bin/sh
+# wp-cli entry point for the wpcli container
+umask 0027
+exec /usr/local/bin/wp --path=/var/www/html "$@"

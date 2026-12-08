@@ -1,0 +1,6 @@
+#!/bin/sh
+# The one command fsops may run (as wpsvc, without a password). PLAN.md §5.2, §5.4.
+case "${1:-}" in
+  backup-db|backup-files|inventory|health) exec /usr/local/sbin/fswp-vmctl "export-$1" ;;
+  *) echo "usage: fswp-export backup-db|backup-files|inventory|health" >&2; exit 1 ;;
+esac

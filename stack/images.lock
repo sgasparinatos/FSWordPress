@@ -1,0 +1,3 @@
+# Written by 'fswp.sh images pin'. Commit this file.
+# image <tag> <digest> | file <name> <version> <url> <sha256>
+# (empty: run 'fswp.sh --service <name> images pin' on your machine)

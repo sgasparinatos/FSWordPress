@@ -1,0 +1,10 @@
+# Redis (PLAN.md §7.7), role: {{REDIS_ROLE}}. Users and password: ACL file (Compose secret).
+bind 0.0.0.0
+port 6379
+protected-mode yes
+aclfile /run/secrets/users.acl
+maxmemory {{REDIS_MAXMEMORY}}
+maxmemory-policy {{D_REDIS_POLICY}}
+appendonly {{D_REDIS_AOF}}
+save ""
+dir {{D_REDIS_DIR}}

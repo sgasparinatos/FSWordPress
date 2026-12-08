@@ -1,0 +1,9 @@
+# Who can decrypt services/*.secrets.env (PLAN.md §11.2, decision D16).
+# Replace the three placeholders with real age PUBLIC keys (README: "Keys").
+# After changing this list: sops updatekeys services/*.secrets.env
+creation_rules:
+  - path_regex: services/[^/]+\.secrets\.env$
+    age: >-
+      age1REPLACE_WITH_ADMIN_PUBLIC_KEY,
+      age1REPLACE_WITH_HOST_PUBLIC_KEY,
+      age1REPLACE_WITH_RECOVERY_PUBLIC_KEY

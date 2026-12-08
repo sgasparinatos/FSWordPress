@@ -1,0 +1,11 @@
+# Time sync with NTS (authenticated NTP) to Cloudflare (PLAN.md §5.3, review B19)
+server time.cloudflare.com iburst nts
+ntsdumpdir /var/lib/chrony
+driftfile /var/lib/chrony/chrony.drift
+makestep 1 3
+rtcsync
+leapsectz right/UTC
+logdir /var/log/chrony
+# never serve time to anyone
+port 0
+cmdport 0

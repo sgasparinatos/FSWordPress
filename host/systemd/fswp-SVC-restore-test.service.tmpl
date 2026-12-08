@@ -1,0 +1,7 @@
+[Unit]
+Description=FSWordPress monthly restore test of {{SERVICE_NAME}} (from the off-site copy)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{D_FSWP_ROOT}}/fswpctl --service {{SERVICE_NAME}} restore-test --timer

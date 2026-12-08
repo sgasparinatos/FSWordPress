@@ -1,0 +1,9 @@
+[Unit]
+Description=Monthly restore test of {{SERVICE_NAME}}
+
+[Timer]
+OnCalendar=*-*-01 05:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

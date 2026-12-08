@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# fswpctl: day-to-day operations for one service, run on the HOST as root (PLAN.md §9 "Ops").
+#
+#   fswpctl --service NAME COMMAND [args]
+#
+#   status                         containers, plugin lock, deployed commit, timers
+#   health [--timer]               all health checks; alerts on change (PLAN.md §9 Monitoring)
+#   logs [SERVICE]                 container logs
+#   wp ARGS...                     wp-cli (non-interactive)
+#   backup [--timer]               DB + wp-content -> restic, then off-site copy
+#   restore [SNAPSHOT]             restore DB + wp-content from a backup (default: latest)
+#   restore-test [--timer]         restore the latest off-site backup into a scratch MySQL and check it
+#   snapshot [list|restore DATE]   cold copy of the VM disks (about 1 minute of downtime)
+#   update [--check]               new images/versions: backup, deploy, update-db, roll back on failure
+#   plugins lock|unlock [--minutes N]|status|update SLUG...|--all
+#   site-sync                      re-apply first-install site settings (shows the changes first)
+#   vulnscan [--timer]             WPScan check of core, plugins, themes (PLAN.md §7.11)
+#   audit                          CIS + lynis audit in the VM, reports to BASE_DIR/reports
+#   incident isolate|collect|restore   incident runbook steps (PLAN.md §16)
+#   restart-vm                     clean VM restart (applies CPU/RAM changes)
+#   shell                          SSH into the VM as the admin user
+set -euo pipefail
+
+FSWP_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+export FSWP_ROOT
+. "$FSWP_ROOT/lib/common.sh"
+. "$FSWP_ROOT/lib/config.sh"
+. "$FSWP_ROOT/lib/remote.sh"
+# shellcheck source=/dev/null
+for f in "$FSWP_ROOT"/host/phase-*.sh; do . "$f"; done
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
+
+SERVICE="" TIMER=0 ARGS=()
+while (($#)); do
+  case "$1" in
+    --service) SERVICE="${2:?}"; shift 2 ;;
+    --timer) TIMER=1; FSWP_YES=1; shift ;;
+    --yes) FSWP_YES=1; shift ;;
+    -h|--help) usage 0 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+export FSWP_YES
+[[ -n "$SERVICE" && ${#ARGS[@]} -gt 0 ]] || usage 1
+need_root
+CMD="${ARGS[0]}"; ARGS=("${ARGS[@]:1}")
+
+cfg_load "$SERVICE"
+cfg_load_secrets "$SERVICE"
+cfg_validate
+cfg_report || die "settings invalid"
+cfg_derive
+
+SD="$(host_secret_dir)"
+STATE="${CFG[BASE_DIR]}/state"
+vmctl() { vm_sudo /usr/local/sbin/fswp-vmctl "$@"; }
+
+# ------------------------------------------------------------------ alerts --
+send_alert() {  # send_alert LEVEL SUBJECT BODY
+  local level="$1" subject="[fswp ${CFG[SERVICE_NAME]}] $1: $2" body="$3"
+  { printf 'To: %s\nFrom: %s\nSubject: %s\n\n%s\n\n-- fswpctl on %s\n' \
+      "${CFG[ALERT_EMAIL]}" "${CFG[SMTP_FROM]}" "$subject" "$body" "$(hostname -s)"; } \
+    | msmtp -C "$SD/msmtprc" -t || err "could not send alert email: $subject"
+  if [[ -s "$SD/health-webhook" ]]; then
+    jq -n --arg t "$subject"$'\n'"$body" '{text:$t}' \
+      | curl -fsS -m 10 -H 'Content-Type: application/json' -d @- "$(cat "$SD/health-webhook")" >/dev/null \
+      || err "could not post to HEALTH_WEBHOOK"
+  fi
+}
+
+on_timer_failure() {  # for --timer runs: an alert instead of a silent failure
+  local what="$1"
+  trap 'rc=$?; ((rc)) && send_alert CRITICAL "$what failed" "fswpctl $CMD exited with $rc. See: journalctl -u fswp-${CFG[SERVICE_NAME]}-$CMD.service"' EXIT
+}
+
+# ------------------------------------------------------------------ backup --
+cmd_backup() {
+  ((TIMER)) && on_timer_failure backup
+  local st="${CFG[BASE_DIR]}/staging/backup" svc="${CFG[SERVICE_NAME]}"
+  rm -rf "$st"; install -d -m 0700 "$st/files"
+  log "dumping the database"
+  vm_ops backup-db >"$st/db.sql"
+  grep -q 'Dump completed' < <(tail -c 200 "$st/db.sql") || die "database dump is incomplete"
+  log "copying wp-content"
+  vm_ops backup-files | tar -x -C "$st/files"
+  vm_ops inventory >"$st/inventory.json"
+  jq -e .core "$st/inventory.json" >/dev/null || die "inventory is not valid JSON"
+  cp "$st/inventory.json" "$STATE/inventory.json"
+
+  restic_local backup -q --tag "$svc" --tag db --stdin --stdin-filename "$svc-db.sql" <"$st/db.sql"
+  restic_local backup -q --tag "$svc" --tag files --host "$svc" "$st/files" "$st/inventory.json"
+  # shellcheck disable=SC2086
+  restic_local forget -q --prune ${CFG[D_RESTIC_KEEP]}
+  date -u +%s >"$STATE/last-backup"
+  shred -u "$st/db.sql"; rm -rf "$st"
+  log "local backup done"
+
+  local off="${CFG[BACKUP_OFFSITE_REPO]}"
+  if [[ -n "$off" && "$off" != none ]]; then
+    log "copying to the off-site repository"
+    restic_offsite copy -q --from-repo "${CFG[BACKUP_REPO]}" --from-password-file "$SD/restic-password"
+    # shellcheck disable=SC2086
+    restic_offsite forget -q --prune ${CFG[D_RESTIC_KEEP]}
+    date -u +%s >"$STATE/last-offsite"
+    log "off-site copy done"
+  fi
+  trap - EXIT
+}
+
+cmd_restore() {
+  local snap="${1:-latest}" st="${CFG[BASE_DIR]}/staging/restore"
+  confirm "Restore the database and wp-content of ${CFG[SITE_DOMAIN]} from backup '$snap'? Current content is overwritten." || die "cancelled"
+  rm -rf "$st"; install -d -m 0700 "$st"
+  # The files snapshot taken in the same backup run as the chosen database snapshot
+  local snaps db_time files_snap
+  snaps="$(restic_local snapshots --json)"
+  if [[ "$snap" == latest ]]; then
+    snap="$(jq -r '[.[] | select(.tags | index("db"))] | sort_by(.time) | last.short_id' <<<"$snaps")"
+  fi
+  db_time="$(jq -r --arg s "$snap" '.[] | select(.short_id == $s or .id == $s) | .time' <<<"$snaps")"
+  [[ -n "$db_time" ]] || die "no snapshot $snap (fswpctl ... restore with an ID from 'restic snapshots')"
+  files_snap="$(jq -r --arg t "$db_time" '[.[] | select((.tags | index("files")) and .time >= $t)] | sort_by(.time) | first.short_id // empty' <<<"$snaps")"
+  [[ -n "$files_snap" ]] || die "no files snapshot from the same backup run as $snap"
+  info "database snapshot $snap, files snapshot $files_snap"
+  restic_local restore "$snap" --target "$st/db" -q
+  restic_local restore "$files_snap" --target "$st/f" -q
+  local dump; dump="$(find "$st/db" -name '*-db.sql' | head -1)"
+  [[ -n "$dump" ]] || die "no database dump in snapshot $snap"
+  local filesdir; filesdir="$(find "$st/f" -type d -name files | head -1)"
+  tar -C "$filesdir" -cf "$st/files.tar" .
+  vm_ssh 'umask 077; mkdir -p ~/.fswp-run'
+  vm_ssh 'cat > ~/.fswp-run/db.sql' <"$dump"
+  vm_ssh 'cat > ~/.fswp-run/files.tar' <"$st/files.tar"
+  vmctl import-db "/home/${CFG[VM_ADMIN_USER]}/.fswp-run/db.sql"
+  vmctl import-files "/home/${CFG[VM_ADMIN_USER]}/.fswp-run/files.tar"
+  vm_cleanup_run_dir
+  find "$st" -type f -exec shred -u {} +; rm -rf "$st"
+  log "restored from $snap. Check the site, then run 'fswpctl --service ${CFG[SERVICE_NAME]} health'."
+}
+
+# A real restore of the database into a throwaway MySQL, from the off-site copy (PLAN.md §9, V44)
+cmd_restore_test() {
+  ((TIMER)) && on_timer_failure restore-test
+  need_cmd podman
+  local st="${CFG[BASE_DIR]}/staging/restore-test" src=local off="${CFG[BACKUP_OFFSITE_REPO]}"
+  rm -rf "$st"; install -d -m 0700 "$st"
+  if [[ -n "$off" && "$off" != none ]]; then src=offsite; rr() { restic_offsite "$@"; }; else rr() { restic_local "$@"; }; fi
+  log "restore test from the $src repository"
+  rr check -q --read-data-subset=5%
+  rr restore latest --tag db --target "$st" -q
+  local dump; dump="$(find "$st" -name '*-db.sql' | head -1)"
+  [[ -s "$dump" ]] || die "no database dump in the latest $src snapshot"
+  local img; img="docker.io/mysql:${CFG[DB_IMAGE_VERSION]}@$(lock_image "mysql:${CFG[DB_IMAGE_VERSION]}")"
+  local name="fswp-restoretest-${CFG[SERVICE_NAME]}" pw; pw="$(rand_alnum 24)"
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman run -d --rm --name "$name" --network none -e MYSQL_ROOT_PASSWORD="$pw" --tmpfs /var/lib/mysql "$img" >/dev/null
+  trap 'podman rm -f "$name" >/dev/null 2>&1 || true; find "$st" -type f -exec shred -u {} + 2>/dev/null; rm -rf "$st"' RETURN
+  local i; for i in $(seq 1 60); do podman exec "$name" mysqladmin ping -uroot -p"$pw" --silent >/dev/null 2>&1 && break; sleep 2; done
+  podman exec -i -e MYSQL_PWD="$pw" "$name" mysql -uroot <"$dump"
+  local siteurl
+  siteurl="$(podman exec -e MYSQL_PWD="$pw" "$name" mysql -uroot -N -e \
+    "SELECT option_value FROM \`${CFG[DB_NAME]}\`.\`${CFG[DB_TABLE_PREFIX]}options\` WHERE option_name='siteurl'")"
+  [[ "$siteurl" == "https://${CFG[SITE_DOMAIN]}" ]] || die "restore test: siteurl is '$siteurl'"
+  log "restore test passed ($src copy, siteurl $siteurl)"
+  date -u +%s >"$STATE/last-restore-test"
+  trap - EXIT
+}
+
+# ---------------------------------------------------------------- snapshot --
+vm_nvram() { virsh dumpxml "${CFG[D_VM_NAME]}" | sed -n 's:.*<nvram[^>]*>\(.*\)</nvram>.*:\1:p' | head -1; }
+
+cmd_snapshot() {
+  local name="${CFG[D_VM_NAME]}" dir="${CFG[BASE_DIR]}/vm/snapshots" vmd="${CFG[BASE_DIR]}/vm" sub="${1:-create}"
+  install -d -m 0700 "$dir"
+  case "$sub" in
+    list) ls -1 "$dir" ;;
+    create)
+      confirm "Snapshot $name: the site is offline for about a minute. Continue?" || die "cancelled"
+      local d; d="$dir/$(date +%F-%H%M)"; install -d -m 0700 "$d"
+      virsh shutdown "$name" >/dev/null; vm_wait_off "$name" || die "VM did not shut down"
+      qemu-img convert -O qcow2 "$vmd/$name-os.qcow2" "$d/os.qcow2"
+      [[ -f "$vmd/$name-data.qcow2" ]] && qemu-img convert -O qcow2 "$vmd/$name-data.qcow2" "$d/data.qcow2"
+      cp "$(vm_nvram)" "$d/nvram.fd"
+      virsh start "$name" >/dev/null
+      log "snapshot $d"
+      ls -1d "$dir"/*/ | sort | head -n -"${CFG[SNAPSHOT_KEEP]}" | xargs -r rm -rf
+      vm_wait_ssh 300 ;;
+    restore)
+      local d="$dir/${2:?snapshot restore DATE (see: snapshot list)}"
+      [[ -f "$d/os.qcow2" ]] || die "no snapshot $d"
+      confirm "Restore VM $name to $(basename "$d")? Everything since then is lost." || die "cancelled"
+      virsh shutdown "$name" >/dev/null || true; vm_wait_off "$name" || virsh destroy "$name"
+      qemu-img convert -O qcow2 "$d/os.qcow2" "$vmd/$name-os.qcow2"
+      [[ -f "$d/data.qcow2" ]] && qemu-img convert -O qcow2 "$d/data.qcow2" "$vmd/$name-data.qcow2"
+      cp "$d/nvram.fd" "$(vm_nvram)"
+      virsh start "$name" >/dev/null; vm_wait_ssh 300
+      log "VM restored to $(basename "$d")" ;;
+    *) die "snapshot [list|restore DATE]" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ update --
+cmd_update() {
+  if [[ "${1:-}" == --check ]]; then
+    local latest inv
+    latest="$(curl -fsS 'https://api.wordpress.org/core/version-check/1.7/' | jq -r '.offers[0].current')"
+    echo "WordPress: settings ${CFG[WP_VERSION]}, latest $latest"
+    inv="$(vm_ops inventory)"
+    jq -r '.plugins[], .themes[] | select(.update_version != null and .update_version != "") | "\(.name): \(.version) -> \(.update_version)"' <<<"$inv" \
+      | sed 's/^/update available: /' || true
+    info "core: bump WP_VERSION in a pull request; plugins: fswpctl --service ${CFG[SERVICE_NAME]} plugins update SLUG"
+    return
+  fi
+  git_require_clean
+  log "update: backup first (database upgrades cannot be undone without it)"
+  cmd_backup
+  local snap; snap="$(restic_local snapshots --json --tag db | jq -r 'last.short_id')"
+  info "to go back after a database upgrade: fswpctl --service ${CFG[SERVICE_NAME]} restore $snap"
+  vmctl save-env
+  if ! "$FSWP_ROOT/fswp.sh" --service "${CFG[SERVICE_NAME]}" --yes stack; then
+    err "deploy failed: rolling back to the previous images"
+    vmctl rollback || true
+    die "update failed and was rolled back (database changes, if any, are not undone: restore $snap)"
+  fi
+  local rc=0; "$0" --service "${CFG[SERVICE_NAME]}" health || rc=$?
+  ((rc < 2)) || die "health is CRITICAL after the update (to go back: fswpctl --service ${CFG[SERVICE_NAME]} restore $snap)"
+  log "update done"
+}
+
+# ----------------------------------------------------------------- plugins --
+cmd_plugins() {
+  case "${1:-status}" in
+    update)
+      shift; (($#)) || die "plugins update SLUG...|--all"
+      log "backup before the plugin update"; cmd_backup
+      vmctl plugins update "$@"
+      cmd_vulnscan_one_off ;;
+    lock|unlock|status) vmctl plugins "$@"
+      [[ "$1" == lock ]] && cmd_vulnscan_one_off; return 0 ;;
+    *) die "plugins lock|unlock [--minutes N]|status|update SLUG...|--all" ;;
+  esac
+}
+cmd_vulnscan_one_off() {
+  [[ "${CFG[VULN_SCAN_PROVIDER]}" == wpscan ]] || return 0
+  vm_ops inventory >"$STATE/inventory.json" && cmd_vulnscan --refresh-changed || warn "vulnerability check failed"
+}
+
+# --------------------------------------------------------------- site-sync --
+cmd_site_sync() {
+  local -A want=(
+    [blogname]="${CFG[SITE_TITLE]}" [blogdescription]="${CFG[SITE_TAGLINE]}" [timezone_string]="${CFG[SITE_TIMEZONE]}"
+    [permalink_structure]="${CFG[SITE_PERMALINKS]}" [blog_public]="${CFG[D_SEARCH_PUBLIC]}"
+    [users_can_register]="$([[ ${CFG[SITE_REGISTRATION]} == on ]] && echo 1 || echo 0)"
+    [default_comment_status]="$([[ ${CFG[SITE_COMMENTS]} == on ]] && echo open || echo closed)"
+  )
+  local k cur changes=()
+  for k in "${!want[@]}"; do
+    cur="$(vmctl wp option get "$k" 2>/dev/null | tr -d '\r')"
+    [[ "$cur" == "${want[$k]}" ]] || changes+=("$k")
+    [[ "$cur" == "${want[$k]}" ]] || printf '  %-24s %s  ->  %s\n' "$k" "${cur:-<empty>}" "${want[$k]}"
+  done
+  ((${#changes[@]})) || { log "WordPress already matches the settings"; return; }
+  confirm "Apply these ${#changes[@]} change(s) to WordPress?" || die "cancelled"
+  for k in "${changes[@]}"; do vmctl wp option update "$k" "${want[$k]}" >/dev/null; done
+  vmctl wp rewrite flush >/dev/null
+  log "site settings applied"
+}
+
+# ---------------------------------------------------------------- vulnscan --
+vercmp_lt() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]; }
+
+cmd_vulnscan() {
+  ((TIMER)) && on_timer_failure vulnscan
+  [[ "${CFG[VULN_SCAN_PROVIDER]}" == wpscan ]] || { info "VULN_SCAN_PROVIDER=none"; return 0; }
+  local inv="$STATE/inventory.json" cache="$STATE/wpscan" token budget refresh now
+  [[ -s "$inv" ]] || vm_ops inventory >"$inv"
+  install -d -m 0700 "$cache"
+  token="$(cat "$SD/wpscan-token")"; budget="${CFG[VULN_SCAN_DAILY_BUDGET]}"
+  refresh=$(( CFG[VULN_SCAN_REFRESH_DAYS] * 86400 )); now="$(date +%s)"
+  [[ "${1:-}" == --refresh-changed ]] && refresh=999999999   # only items whose version changed
+
+  # items: kind slug version
+  local items=() item kind slug ver f age used=0 skipped=()
+  items+=("core wordpress $(jq -r .core "$inv")")
+  while read -r slug ver; do items+=("plugin $slug $ver"); done < <(jq -r '.plugins[] | "\(.name) \(.version)"' "$inv")
+  while read -r slug ver; do items+=("theme $slug $ver"); done < <(jq -r '.themes[] | "\(.name) \(.version)"' "$inv")
+
+  for item in "${items[@]}"; do
+    read -r kind slug ver <<<"$item"
+    f="$cache/$kind-$slug.json"
+    age=$(( now - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+    if [[ -f "$f" && "$(cat "$f.version" 2>/dev/null)" == "$ver" && $age -lt $refresh ]]; then continue; fi
+    if ((used >= budget)); then skipped+=("$kind $slug"); continue; fi
+    local url
+    case "$kind" in
+      core) url="https://wpscan.com/api/v3/wordpresses/${ver//./}" ;;
+      plugin) url="https://wpscan.com/api/v3/plugins/$slug" ;;
+      theme) url="https://wpscan.com/api/v3/themes/$slug" ;;
+    esac
+    if curl -fsS -m 20 -H "Authorization: Token token=$token" "$url" -o "$f.new" 2>/dev/null; then
+      mv "$f.new" "$f"; echo "$ver" >"$f.version"
+    else
+      rm -f "$f.new"; echo '{}' >"$f"; echo "$ver" >"$f.version"   # 404 = unknown to WPScan
+    fi
+    ((used++)) || true
+  done
+
+  local report found=0 lines="" fixed title ref
+  report="${CFG[BASE_DIR]}/reports/wpscan-$(date +%F).md"
+  for item in "${items[@]}"; do
+    read -r kind slug ver <<<"$item"
+    f="$cache/$kind-$slug.json"; [[ -s "$f" ]] || continue
+    while IFS=$'\t' read -r title fixed ref; do
+      [[ -n "$title" ]] || continue
+      if [[ "$fixed" == null || -z "$fixed" ]] || vercmp_lt "$ver" "$fixed"; then
+        found=1
+        lines+="- **$kind $slug $ver**: $title. Fixed in: ${fixed/null/not yet}. $ref"$'\n'
+        [[ "$kind" == plugin && "$fixed" != null ]] && lines+="  Fix: \`fswpctl --service ${CFG[SERVICE_NAME]} plugins update $slug\`"$'\n'
+      fi
+    done < <(jq -r 'to_entries[0].value.vulnerabilities // [] | .[] | [.title, (.fixed_in // "null"), ("https://wpscan.com/vulnerability/" + .id)] | @tsv' "$f" 2>/dev/null)
+  done
+  { echo "# WPScan report ${CFG[SERVICE_NAME]} $(date -u +%FT%TZ)"; echo
+    ((found)) && printf '%s' "$lines" || echo "No known vulnerabilities in the installed versions."
+    ((${#skipped[@]})) && { echo; echo "Not checked today (daily budget of $budget API requests reached): ${skipped[*]}"; }
+    echo; echo "API requests used: $used"; } >"$report"
+  log "WPScan report: $report"
+  ((found)) && send_alert WARNING "vulnerable WordPress components" "$(cat "$report")"
+  ((TIMER)) && trap - EXIT
+  return 0
+}
+
+# ------------------------------------------------------------------ health --
+cmd_health() {
+  local json level=0 msgs=()
+  add() { msgs+=("$2: $3"); (( $1 > level )) && level=$1; }   # add LEVEL(1 warn,2 crit) AREA TEXT
+  [[ "$(virsh domstate "${CFG[D_VM_NAME]}" 2>/dev/null)" == running ]] || add 2 vm "VM is not running"
+  if json="$(vm_ops health 2>/dev/null)" && jq -e . >/dev/null <<<"$json"; then
+    while read -r line; do add 2 container "$line"; done < <(jq -r '.containers[] | select(.state != "running" or (.health != "" and .health != "healthy")) | "\(.service) is \(.state) \(.health)"' <<<"$json")
+    [[ "$(jq -r .tunnel <<<"$json")" == up ]] || add 2 tunnel "Cloudflare Tunnel is not connected"
+    while read -r line; do add 1 disk "$line"; done < <(jq -r --argjson t "${CFG[DISK_ALERT_PERCENT]}" '.disks[] | select(.percent >= $t) | "\(.mount) is \(.percent)% full"' <<<"$json")
+    [[ "$(jq -r .aide <<<"$json")" == *" ok" || "$(jq -r .aide <<<"$json")" == never ]] || add 1 aide "AIDE reported file changes: $(jq -r .aide <<<"$json")"
+    [[ "$(jq -r .integrity <<<"$json")" == *mismatch* ]] && add 2 integrity "WordPress/plugin checksum mismatch"
+    [[ "$(jq -r .plugins <<<"$json")" == UNLOCKED* ]] && add 1 plugins "plugins are unlocked: $(jq -r .plugins <<<"$json")"
+    (( $(jq -r .egress_denied <<<"$json") > 0 )) && add 1 egress "$(jq -r .egress_denied <<<"$json") outbound requests refused by the egress proxy (new plugin needing EGRESS_ALLOW_EXTRA, or a plugin calling home)"
+    (( $(jq -r .waf_blocks <<<"$json") > 200 )) && add 1 waf "$(jq -r .waf_blocks <<<"$json") WAF blocks since the last check"
+    local upd; upd="$(jq -r .security_updates_pending <<<"$json")"
+    if ((upd > 0)); then
+      [[ -f "$STATE/updates-since" ]] || date +%s >"$STATE/updates-since"
+      (( $(date +%s) - $(cat "$STATE/updates-since") > 7*86400 )) && add 1 updates "$upd security updates pending for more than 7 days"
+    else rm -f "$STATE/updates-since"; fi
+  else
+    add 2 vm "health report from the VM failed (SSH as fsops)"
+  fi
+  local now; now="$(date +%s)"
+  [[ -f "$STATE/last-backup" ]] && (( now - $(cat "$STATE/last-backup") > 36*3600 )) && add 1 backup "last backup is older than 36 hours"
+  local off="${CFG[BACKUP_OFFSITE_REPO]}"
+  [[ -n "$off" && "$off" != none && -f "$STATE/last-offsite" ]] && (( now - $(cat "$STATE/last-offsite") > 48*3600 )) && add 1 backup "last off-site copy is older than 48 hours"
+  local p; p="$(df -P "${CFG[BACKUP_REPO]}" | awk 'NR==2 {gsub("%","",$5); print $5}')"
+  ((p >= CFG[DISK_ALERT_PERCENT])) && add 1 disk "host backup disk is ${p}% full"
+
+  local names=(OK WARNING CRITICAL) summary
+  summary="$(printf '%s\n' "${msgs[@]:-}" | sort)"
+  printf '%s: %s\n' "${CFG[SERVICE_NAME]}" "${names[$level]}"
+  [[ -n "$summary" ]] && printf '  %s\n' "${msgs[@]}"
+  if ((TIMER)); then
+    local state prev
+    state="${names[$level]}|$(printf '%s' "$summary" | sha256sum | cut -c1-16)"
+    prev="$(cat "$STATE/health-state" 2>/dev/null || true)"
+    if [[ "$state" != "$prev" ]]; then
+      send_alert "${names[$level]}" "health changed" "${summary:-All checks OK again.}"
+      echo "$state" >"$STATE/health-state"
+    fi
+    if [[ "$(cat "$STATE/health-digest" 2>/dev/null)" != "$(date +%F)" && "$(date +%H)" -ge 8 ]]; then
+      date +%F >"$STATE/health-digest"
+      send_alert "${names[$level]}" "daily digest" "${summary:-All checks OK.}"$'\n\n'"Last backup: $(date -d "@$(cat "$STATE/last-backup" 2>/dev/null || echo 0)")"
+    fi
+  fi
+  ((TIMER)) && return 0   # alerts were sent; a warning should not mark the timer unit as failed
+  return "$level"
+}
+
+# ----------------------------------------------------------------- incident --
+cmd_incident() {
+  case "${1:-}" in
+    isolate) vmctl isolate ;;
+    collect)
+      local out; out="${CFG[BASE_DIR]}/reports/incident-$(date +%F-%H%M).tar.gz"
+      vmctl incident-collect >"$out"; chmod 0600 "$out"
+      log "evidence saved to $out (also take a snapshot: fswpctl ... snapshot)" ;;
+    restore) vmctl unisolate ;;
+    *) die "incident isolate|collect|restore (PLAN.md §16)" ;;
+  esac
+}
+
+cmd_audit() {
+  vm_sudo bash -c '/opt/debian-cis/bin/hardening.sh --allow-unsupported-distribution --audit-all >/var/log/fswp/cis-audit.log 2>&1; lynis audit system --quiet --no-colors >/var/log/fswp/lynis.log 2>&1; cat /var/log/fswp/cis-audit.log' \
+    >"${CFG[BASE_DIR]}/reports/cis-audit-$(date +%F).log" || true
+  vm_sudo cat /var/log/fswp/lynis.log >"${CFG[BASE_DIR]}/reports/lynis-$(date +%F).log" || true
+  grep -E 'Global Score|Total' "${CFG[BASE_DIR]}/reports/cis-audit-$(date +%F).log" | tail -3 || true
+  log "reports in ${CFG[BASE_DIR]}/reports/"
+}
+
+case "$CMD" in
+  status) vmctl status; systemctl list-timers "fswp-${CFG[SERVICE_NAME]}-*" --no-pager ;;
+  health) cmd_health ;;
+  logs) vmctl logs "${ARGS[@]}" ;;
+  wp) vmctl wp "${ARGS[@]}" ;;
+  backup) cmd_backup ;;
+  restore) cmd_restore "${ARGS[@]}" ;;
+  restore-test) cmd_restore_test ;;
+  snapshot) cmd_snapshot "${ARGS[@]}" ;;
+  update) cmd_update "${ARGS[@]}" ;;
+  plugins) cmd_plugins "${ARGS[@]}" ;;
+  site-sync) cmd_site_sync ;;
+  vulnscan) cmd_vulnscan ;;
+  audit) cmd_audit ;;
+  incident) cmd_incident "${ARGS[@]}" ;;
+  restart-vm)
+    confirm "Restart VM ${CFG[D_VM_NAME]} (a short outage)?" || die "cancelled"
+    virsh shutdown "${CFG[D_VM_NAME]}" >/dev/null; vm_wait_off "${CFG[D_VM_NAME]}" || die "VM did not shut down"
+    virsh start "${CFG[D_VM_NAME]}" >/dev/null; vm_wait_ssh 300 ;;
+  shell) _ssh_opts fsadmin_ed25519; exec ssh -t "${SSH_OPTS[@]/BatchMode=yes/BatchMode=no}" "${CFG[VM_ADMIN_USER]}@${CFG[VM_IP]}" ;;
+  *) usage 1 ;;
+esac

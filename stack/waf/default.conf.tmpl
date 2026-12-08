@@ -1,0 +1,52 @@
+# WAF server: real client IP, ModSecurity + CRS, request controls (PLAN.md §7.5, layers 3-4)
+
+# Rate limits per real client IP. An empty key is not limited, which is how
+# logged-in editors are kept out of the API limit and non-search pages out of the search limit.
+map $http_cookie $fswp_logged_in { default 0; "~wordpress_logged_in_" 1; }
+map $fswp_logged_in $fswp_api_key { 1 ""; default $binary_remote_addr; }
+map $arg_s $fswp_search_key { "" ""; default $binary_remote_addr; }
+limit_req_zone $binary_remote_addr zone=fswp_login:10m rate={{RATE_LIMIT_LOGIN}};
+limit_req_zone $fswp_api_key zone=fswp_api:10m rate={{RATE_LIMIT_API}};
+limit_req_zone $fswp_search_key zone=fswp_search:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=fswp_general:20m rate={{RATE_LIMIT_GENERAL}};
+limit_conn_zone $binary_remote_addr zone=fswp_conn:10m;
+limit_req_status 429;
+limit_conn_status 429;
+
+map $request_method $fswp_bad_method { default 1; GET 0; HEAD 0; POST 0; OPTIONS 0; }
+map $args $fswp_author_scan { default 0; "~(^|&)author=[0-9]" 1; }
+map "$fswp_logged_in:$uri" $fswp_users_api { default 0; "~^0:/wp-json/wp/v2/users" 1; }
+
+server {
+  listen 8080 default_server;
+  server_name _;
+
+  # Only cloudflared (edge network) may tell us the client IP
+  set_real_ip_from 172.30.2.0/24;
+  real_ip_header CF-Connecting-IP;
+
+  modsecurity on;
+  modsecurity_rules_file /etc/fswp/setup.conf;
+
+  client_max_body_size {{PHP_UPLOAD_MAX_MB}}m;
+  limit_conn fswp_conn 50;
+
+  if ($fswp_bad_method) { return 405; }
+  if ($fswp_author_scan) { return 404; }
+  if ($fswp_users_api) { return 404; }
+
+  location = /fswp-healthz { access_log off; modsecurity off; allow 127.0.0.1; deny all; return 200 "ok\n"; }
+
+  # Probing for files that should never exist on a WordPress site
+  location ~ /\.(?!well-known/) { return 404; }
+  location ~* \.(sql|bak|old|orig|swp|env|log|ini|sh)$ { return 404; }
+
+  location = /wp-login.php { limit_req zone=fswp_login burst=5 nodelay; include /etc/fswp/proxy.conf; }
+  location = /xmlrpc.php { {{D_XMLRPC_WAF}} }
+  location ^~ /wp-json/ { limit_req zone=fswp_api burst=30 nodelay; include /etc/fswp/proxy.conf; }
+  location / {
+    limit_req zone=fswp_general burst=60 nodelay;
+    limit_req zone=fswp_search burst=10 nodelay;
+    include /etc/fswp/proxy.conf;
+  }
+}

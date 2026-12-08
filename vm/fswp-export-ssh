@@ -1,0 +1,11 @@
+#!/bin/sh
+# Forced command for the fsops SSH key (PLAN.md §5.2). Only four verbs are allowed;
+# anything else is refused and logged. Runs as fsops; the work runs as wpsvc.
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  backup-db|backup-files|inventory|health)
+    exec sudo -n -u wpsvc /usr/local/sbin/fswp-export "$SSH_ORIGINAL_COMMAND" ;;
+  *)
+    logger -p auth.warning -t fswp-export "refused fsops command: ${SSH_ORIGINAL_COMMAND:-<shell>}"
+    echo "refused" >&2
+    exit 1 ;;
+esac

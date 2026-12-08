@@ -1,0 +1,7 @@
+# debian-cis checks switched OFF for FSWordPress, one check name per line
+# (the file name in /opt/debian-cis/etc/conf.d/ without .cfg). Each must be
+# explained in cis-exceptions.md. harden.sh warns about names it cannot find.
+#
+# Empty until verified against the pinned debian-cis version: run `harden` on a
+# test VM, read /var/log/fswp/cis-apply.log, and add here any check that
+# disables overlay/fuse, restricts user namespaces, or adds noexec to /srv.

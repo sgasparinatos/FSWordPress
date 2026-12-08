@@ -1,0 +1,42 @@
+# Checks only. CI never decrypts credentials and never deploys (PLAN.md §11.5):
+# it has no age key, no SSH key and no Cloudflare token.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      # Third-party actions are pinned to a commit SHA. Renovate keeps them current.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: gitleaks (full history)
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact --no-banner
+      - name: credentials files are encrypted
+        run: tools/check-secrets-encrypted.sh
+      - name: settings parser tests
+        run: tests/config-tests.sh
+      - name: config check for every service (credentials not checked)
+        run: |
+          for f in services/*.conf; do
+            n="$(basename "$f" .conf)"; [ "$n" = minimal ] && continue
+            ./fswp.sh --service "$n" config check --no-secrets
+          done
+      - name: shellcheck
+        run: shellcheck -x --severity=warning fswp.sh fswpctl lib/*.sh host/*.sh vm/*.sh vm/fswp-vmctl tools/*.sh tests/*.sh
+      - name: hadolint
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w hadolint/hadolint:v2.12.0 hadolint \
+            stack/wordpress/Dockerfile stack/waf/Dockerfile stack/egress-proxy/Dockerfile
+      - name: compose file is valid
+        run: tests/compose-check.sh
+      - name: Trivy config scan
+        run: docker run --rm -v "$PWD:/src:ro" aquasec/trivy:0.62.1 config --exit-code 1 --severity HIGH,CRITICAL /src/stack

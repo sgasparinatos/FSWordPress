@@ -1,0 +1,16 @@
+# Engine settings (generated). WAF_MODE=detect -> DetectionOnly, block -> On.
+SecRuleEngine {{D_WAF_RULE_ENGINE}}
+SecRequestBodyAccess On
+SecRequestBodyLimit {{D_WAF_BODY_LIMIT}}
+SecRequestBodyNoFilesLimit 5242880
+SecRequestBodyLimitAction Reject
+SecResponseBodyAccess Off
+SecTmpDir /tmp
+SecDataDir /tmp
+SecUploadDir /tmp
+SecAuditEngine RelevantOnly
+SecAuditLogRelevantStatus "^(?:5|4(?!04))"
+SecAuditLogParts ABIJDEFHZ
+SecAuditLogType Serial
+SecAuditLogFormat JSON
+SecAuditLog /dev/stdout

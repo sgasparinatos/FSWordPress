@@ -1,0 +1,8 @@
+# Size cap and rate limit (review B18). Container logs go to journald too.
+[Journal]
+Storage=persistent
+SystemMaxUse={{JOURNAL_MAX_USE}}
+RateLimitIntervalSec=30s
+RateLimitBurst=2000
+Compress=yes
+ForwardToSyslog=no
