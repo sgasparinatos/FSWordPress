@@ -4,6 +4,6 @@
 creation_rules:
   - path_regex: services/[^/]+\.secrets\.env$
     age: >-
-      age1REPLACE_WITH_ADMIN_PUBLIC_KEY,
-      age1REPLACE_WITH_HOST_PUBLIC_KEY,
-      age1REPLACE_WITH_RECOVERY_PUBLIC_KEY
+      age1cgsvemj97a4l2xhak4uwqa3zy0h6v5f2wpeg875dplgcqqtj5axqrgu4y3,
+      age1v2y0c3rmzq5taagxl9tvrzt57p9ug4k485d9f3lp46gckmvp79zqgwttsg,
+      age1dm6ctrxtklrfp5dnwep7udmxz45025dglf5xhhlmhg65fpz6398qmu7txr
